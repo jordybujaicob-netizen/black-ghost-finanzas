@@ -5,6 +5,7 @@ import { supabase } from "../services/supabase";
 import CuentaForm from "../components/CuentaForm";
 
 const ZONA_HORARIA = "America/Lima";
+const DESFASE_LIMA = "-05:00";
 
 /* =========================================================
    ICONOS
@@ -147,6 +148,15 @@ function Icon({ name, className = "h-5 w-5" }) {
       </>
     ),
 
+    calendar: (
+      <>
+        <rect x="3" y="5" width="18" height="16" rx="2" />
+        <path d="M16 3v4" />
+        <path d="M8 3v4" />
+        <path d="M3 10h18" />
+      </>
+    ),
+
     archive: (
       <>
         <rect x="3" y="4" width="18" height="5" rx="1.5" />
@@ -195,6 +205,73 @@ function esTransferencia(movimiento) {
   return descripcion.startsWith("transferencia");
 }
 
+function extraerNotaTransferencia(descripcion) {
+  return String(descripcion || "")
+    .replace(/^Transferencia\s+(enviada|recibida)\s*/i, "")
+    .replace(/^·\s*/, "")
+    .replace(/^Cambio\s+1\s+USD\s*=\s*S\/\s*[\d.,]+\s*/i, "")
+    .replace(/^·\s*/, "")
+    .trim();
+}
+
+function obtenerPartesLima(fecha = new Date()) {
+  const partes = new Intl.DateTimeFormat("en-GB", {
+    timeZone: ZONA_HORARIA,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(fecha);
+
+  const resultado = {};
+
+  partes.forEach((parte) => {
+    if (parte.type !== "literal") resultado[parte.type] = parte.value;
+  });
+
+  return resultado;
+}
+
+function obtenerFechaActualLima() {
+  const partes = obtenerPartesLima();
+  return `${partes.year}-${partes.month}-${partes.day}`;
+}
+
+function obtenerHoraActualLima() {
+  const partes = obtenerPartesLima();
+  return `${partes.hour}:${partes.minute}:${partes.second}`;
+}
+
+function convertirFechaHoraLimaAUtc(fechaLima, horaLima) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fechaLima || ""))) {
+    return null;
+  }
+
+  const coincidencia = String(horaLima || "00:00:00").match(
+    /^(\d{1,2}):(\d{2})(?::(\d{2}))?/
+  );
+
+  const hora = String(Number(coincidencia?.[1] || 0)).padStart(2, "0");
+  const minutos = String(Number(coincidencia?.[2] || 0)).padStart(2, "0");
+  const segundos = String(Number(coincidencia?.[3] || 0)).padStart(2, "0");
+
+  const instante = new Date(
+    `${fechaLima}T${hora}:${minutos}:${segundos}${DESFASE_LIMA}`
+  );
+
+  if (Number.isNaN(instante.getTime())) return null;
+
+  const iso = instante.toISOString();
+
+  return {
+    fecha: iso.slice(0, 10),
+    hora: iso.slice(11, 19),
+  };
+}
+
 function convertirMovimientoAFechaLocal(movimiento) {
   if (!movimiento?.fecha) return null;
 
@@ -230,6 +307,22 @@ function convertirMovimientoAFechaLocal(movimiento) {
   return Number.isNaN(fechaUTC.getTime())
     ? null
     : fechaUTC;
+}
+
+function fechaMovimientoParaInput(movimiento) {
+  const fechaLocal = convertirMovimientoAFechaLocal(movimiento);
+  if (!fechaLocal) return obtenerFechaActualLima();
+
+  const partes = obtenerPartesLima(fechaLocal);
+  return `${partes.year}-${partes.month}-${partes.day}`;
+}
+
+function horaMovimientoLocal(movimiento) {
+  const fechaLocal = convertirMovimientoAFechaLocal(movimiento);
+  if (!fechaLocal) return obtenerHoraActualLima();
+
+  const partes = obtenerPartesLima(fechaLocal);
+  return `${partes.hour}:${partes.minute}:${partes.second}`;
 }
 
 function formatearFechaMovimiento(movimiento) {
@@ -452,6 +545,18 @@ function getRpcErrorMessage(error) {
     return "La cuenta ya no está disponible";
   }
 
+  if (detail.includes("TRANSFERENCIA_NO_ENCONTRADA")) {
+    return "La transferencia ya no está disponible";
+  }
+
+  if (detail.includes("TRANSFERENCIA_INCOMPLETA")) {
+    return "La transferencia está incompleta y no puede modificarse";
+  }
+
+  if (detail.includes("FECHA_INVALIDA")) {
+    return "Selecciona una fecha válida";
+  }
+
   if (detail.includes("CUENTA_CON_MOVIMIENTOS")) {
     return "Esta cuenta tiene movimientos y no puede eliminarse. Puedes archivarla para conservar su historial";
   }
@@ -591,7 +696,11 @@ function Cuentas() {
   const [totalGastos, setTotalGastos] = useState(0);
 
   const [cargando, setCargando] = useState(true);
+  const [recalculandoSaldos, setRecalculandoSaldos] = useState(false);
   const [transfiriendo, setTransfiriendo] = useState(false);
+  const [cargandoTransferencia, setCargandoTransferencia] = useState(false);
+  const [guardandoTransferencia, setGuardandoTransferencia] = useState(false);
+  const [eliminandoTransferencia, setEliminandoTransferencia] = useState(false);
 
   const [mensaje, setMensaje] = useState("");
   const [tipoMensaje, setTipoMensaje] = useState("success");
@@ -600,7 +709,20 @@ function Cuentas() {
     origen: "",
     destino: "",
     monto: "",
+    descripcion: "",
+    fecha: obtenerFechaActualLima(),
   });
+  const [transferenciaEditando, setTransferenciaEditando] = useState(null);
+  const [transferenciaParaEliminar, setTransferenciaParaEliminar] = useState(null);
+  const [transferenciaEdicion, setTransferenciaEdicion] = useState({
+    origen: "",
+    destino: "",
+    monto: "",
+    descripcion: "",
+    fecha: obtenerFechaActualLima(),
+    horaLocal: obtenerHoraActualLima(),
+  });
+  const [tipoCambioEdicion, setTipoCambioEdicion] = useState("");
   const [tipoCambio, setTipoCambio] = useState(() => {
     if (typeof window === "undefined") return "";
     return window.localStorage.getItem(
@@ -637,6 +759,7 @@ function Cuentas() {
   }, [cuentas, monedaResumen]);
 
   const totalCuentas = cuentas.length + cuentasArchivadas.length;
+  const fechaMaxima = obtenerFechaActualLima();
   const puedeEditarSaldoInicial =
     editando?.cantidad_movimientos === 0;
 
@@ -747,6 +870,69 @@ function Cuentas() {
     tipoCambio,
   ]);
 
+  const cuentaOrigenEdicion = useMemo(
+    () =>
+      cuentas.find(
+        (cuenta) => cuenta.id === transferenciaEdicion.origen
+      ) || null,
+    [cuentas, transferenciaEdicion.origen]
+  );
+
+  const cuentaDestinoEdicion = useMemo(
+    () =>
+      cuentas.find(
+        (cuenta) => cuenta.id === transferenciaEdicion.destino
+      ) || null,
+    [cuentas, transferenciaEdicion.destino]
+  );
+
+  const cuentasDestinoEdicion = useMemo(() => {
+    if (!cuentaOrigenEdicion) return [];
+
+    return cuentas.filter(
+      (cuenta) => cuenta.id !== cuentaOrigenEdicion.id
+    );
+  }, [cuentas, cuentaOrigenEdicion]);
+
+  const requiereConversionEdicion = Boolean(
+    cuentaOrigenEdicion &&
+      cuentaDestinoEdicion &&
+      normalizarMoneda(cuentaOrigenEdicion.moneda) !==
+        normalizarMoneda(cuentaDestinoEdicion.moneda)
+  );
+
+  const montoDestinoEdicion = useMemo(() => {
+    if (!cuentaOrigenEdicion || !cuentaDestinoEdicion) return 0;
+
+    const montoOrigen = Number(transferenciaEdicion.monto);
+    if (!Number.isFinite(montoOrigen) || montoOrigen <= 0) return 0;
+
+    const monedaOrigen = normalizarMoneda(cuentaOrigenEdicion.moneda);
+    const monedaDestino = normalizarMoneda(cuentaDestinoEdicion.moneda);
+
+    if (monedaOrigen === monedaDestino) {
+      return Number(montoOrigen.toFixed(2));
+    }
+
+    const cambio = Number(tipoCambioEdicion);
+    if (!Number.isFinite(cambio) || cambio <= 0) return 0;
+
+    if (monedaOrigen === "USD" && monedaDestino === "PEN") {
+      return Number((montoOrigen * cambio).toFixed(2));
+    }
+
+    if (monedaOrigen === "PEN" && monedaDestino === "USD") {
+      return Number((montoOrigen / cambio).toFixed(2));
+    }
+
+    return 0;
+  }, [
+    cuentaOrigenEdicion,
+    cuentaDestinoEdicion,
+    transferenciaEdicion.monto,
+    tipoCambioEdicion,
+  ]);
+
   const donutBackground = useMemo(() => {
     if (!cuentasResumen.length || totalAbsolutoResumen === 0) {
       return "conic-gradient(#1f2937 0deg 360deg)";
@@ -780,6 +966,55 @@ function Cuentas() {
 
   function actualizar() {
     return cargarCuentas();
+  }
+
+  async function recalcularSaldos() {
+    if (recalculandoSaldos) return;
+
+    setRecalculandoSaldos(true);
+
+    try {
+      const { data: totalActualizado, error } = await supabase.rpc(
+        "recalcular_mis_saldos"
+      );
+
+      if (error) {
+        console.log(error);
+
+        const detalle = [error.message, error.details, error.hint, error.code]
+          .filter(Boolean)
+          .join(" ")
+          .toUpperCase();
+
+        mostrarMensaje(
+          detalle.includes("PGRST202") ||
+            detalle.includes("RECALCULAR_MIS_SALDOS")
+            ? "Primero ejecuta el archivo movimientos_atomicos_y_recalculo.sql en Supabase"
+            : "No se pudieron verificar los saldos",
+          "error"
+        );
+        return;
+      }
+
+      const resultadoCuentas = await cargarCuentas(false);
+
+      if (cuentaSeleccionada) {
+        const cuentaActualizada = [
+          ...(resultadoCuentas?.activas || []),
+          ...(resultadoCuentas?.archivadas || []),
+        ].find((cuenta) => cuenta.id === cuentaSeleccionada.id);
+
+        if (cuentaActualizada) {
+          await verMovimientos(cuentaActualizada);
+        }
+      }
+
+      mostrarMensaje(
+        `${Number(totalActualizado || 0)} cuentas verificadas correctamente`
+      );
+    } finally {
+      setRecalculandoSaldos(false);
+    }
   }
 
   async function cargarCuentas(mostrarCarga = true) {
@@ -856,6 +1091,8 @@ function Cuentas() {
 
       setCuentas(activas);
       setCuentasArchivadas(archivadas);
+
+      return { activas, archivadas };
     } finally {
       if (mostrarCarga) setCargando(false);
     }
@@ -1006,6 +1243,7 @@ function Cuentas() {
         origen: actual.origen === cuenta.id ? "" : actual.origen,
         destino: actual.destino === cuenta.id ? "" : actual.destino,
         monto: actual.monto,
+        fecha: actual.fecha,
       }));
 
       setCuentaParaEliminar(null);
@@ -1045,6 +1283,7 @@ function Cuentas() {
         origen: actual.origen === cuenta.id ? "" : actual.origen,
         destino: actual.destino === cuenta.id ? "" : actual.destino,
         monto: actual.monto,
+        fecha: actual.fecha,
       }));
 
       setCuentaParaArchivar(null);
@@ -1081,13 +1320,28 @@ function Cuentas() {
   async function transferir() {
     if (transfiriendo) return;
 
-    const { origen, destino, monto } = transferencia;
+    const { origen, destino, monto, descripcion, fecha } = transferencia;
 
-    if (!origen || !destino || !monto) {
+    if (!origen || !destino || !monto || !fecha) {
       mostrarMensaje(
         "Completa todos los datos de transferencia",
         "error"
       );
+      return;
+    }
+
+    if (fecha > fechaMaxima) {
+      mostrarMensaje("La fecha no puede ser futura", "error");
+      return;
+    }
+
+    const fechaHoraUtc = convertirFechaHoraLimaAUtc(
+      fecha,
+      obtenerHoraActualLima()
+    );
+
+    if (!fechaHoraUtc) {
+      mostrarMensaje("Selecciona una fecha válida", "error");
       return;
     }
 
@@ -1169,6 +1423,9 @@ function Cuentas() {
           p_cuenta_destino: destino,
           p_monto: cantidad,
           p_tipo_cambio: conversionNecesaria ? cambio : null,
+          p_fecha: fechaHoraUtc.fecha,
+          p_hora: fechaHoraUtc.hora,
+          p_descripcion: descripcion.trim() || null,
         }
       );
 
@@ -1182,6 +1439,8 @@ function Cuentas() {
         origen: "",
         destino: "",
         monto: "",
+        descripcion: "",
+        fecha: obtenerFechaActualLima(),
       });
 
       const referencia =
@@ -1209,6 +1468,234 @@ function Cuentas() {
       }
     } finally {
       setTransfiriendo(false);
+    }
+  }
+
+  async function abrirEdicionTransferencia(movimiento) {
+    if (!movimiento?.transferencia_id) {
+      mostrarMensaje(
+        "Esta transferencia antigua no tiene una referencia vinculada",
+        "error"
+      );
+      return;
+    }
+
+    if (cargandoTransferencia) return;
+
+    setCargandoTransferencia(true);
+
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) {
+        mostrarMensaje("Tu sesión terminó. Vuelve a iniciar sesión", "error");
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("movimientos")
+        .select(`
+          id,
+          tipo,
+          monto,
+          descripcion,
+          cuenta_id,
+          fecha,
+          hora,
+          transferencia_id,
+          tipo_cambio
+        `)
+        .eq("usuario_id", user.id)
+        .eq("transferencia_id", movimiento.transferencia_id);
+
+      if (error) {
+        console.log(error);
+        mostrarMensaje("No se pudo cargar la transferencia", "error");
+        return;
+      }
+
+      const salida = data?.find((item) => item.tipo === "GASTO");
+      const entrada = data?.find((item) => item.tipo === "INGRESO");
+
+      if (!salida || !entrada || (data || []).length !== 2) {
+        mostrarMensaje(
+          "La transferencia está incompleta y no puede editarse",
+          "error"
+        );
+        return;
+      }
+
+      setTransferenciaEditando({
+        transferencia_id: movimiento.transferencia_id,
+        salida,
+        entrada,
+      });
+      setTransferenciaEdicion({
+        origen: salida.cuenta_id,
+        destino: entrada.cuenta_id,
+        monto: String(salida.monto ?? ""),
+        descripcion: extraerNotaTransferencia(salida.descripcion),
+        fecha: fechaMovimientoParaInput(salida),
+        horaLocal: horaMovimientoLocal(salida),
+      });
+      setTipoCambioEdicion(
+        salida.tipo_cambio == null ? "" : String(salida.tipo_cambio)
+      );
+    } finally {
+      setCargandoTransferencia(false);
+    }
+  }
+
+  function cerrarEdicionTransferencia(forzar = false) {
+    if (guardandoTransferencia && !forzar) return;
+
+    setTransferenciaEditando(null);
+    setTransferenciaEdicion({
+      origen: "",
+      destino: "",
+      monto: "",
+      descripcion: "",
+      fecha: obtenerFechaActualLima(),
+      horaLocal: obtenerHoraActualLima(),
+    });
+    setTipoCambioEdicion("");
+  }
+
+  async function guardarEdicionTransferencia(event) {
+    event.preventDefault();
+
+    if (!transferenciaEditando || guardandoTransferencia) return;
+
+    const { origen, destino, monto, descripcion, fecha, horaLocal } =
+      transferenciaEdicion;
+    const cantidad = Number(monto);
+
+    if (!origen || !destino || !monto || !fecha) {
+      mostrarMensaje("Completa todos los datos de transferencia", "error");
+      return;
+    }
+
+    if (origen === destino) {
+      mostrarMensaje(
+        "La cuenta de origen y destino deben ser diferentes",
+        "error"
+      );
+      return;
+    }
+
+    if (!Number.isFinite(cantidad) || cantidad <= 0) {
+      mostrarMensaje("Ingresa un monto válido", "error");
+      return;
+    }
+
+    if (!cuentaOrigenEdicion || !cuentaDestinoEdicion) {
+      mostrarMensaje("Una de las cuentas no está disponible", "error");
+      return;
+    }
+
+    if (fecha > fechaMaxima) {
+      mostrarMensaje("La fecha no puede ser futura", "error");
+      return;
+    }
+
+    const cambio = Number(tipoCambioEdicion);
+
+    if (
+      requiereConversionEdicion &&
+      (!Number.isFinite(cambio) || cambio <= 0)
+    ) {
+      mostrarMensaje(
+        "Ingresa un tipo de cambio válido. Ejemplo: 3.60",
+        "error"
+      );
+      return;
+    }
+
+    const fechaHoraUtc = convertirFechaHoraLimaAUtc(fecha, horaLocal);
+
+    if (!fechaHoraUtc) {
+      mostrarMensaje("Selecciona una fecha válida", "error");
+      return;
+    }
+
+    setGuardandoTransferencia(true);
+
+    try {
+      const { error } = await supabase.rpc("editar_transferencia", {
+        p_transferencia_id: transferenciaEditando.transferencia_id,
+        p_cuenta_origen: origen,
+        p_cuenta_destino: destino,
+        p_monto: cantidad,
+        p_tipo_cambio: requiereConversionEdicion ? cambio : null,
+        p_fecha: fechaHoraUtc.fecha,
+        p_hora: fechaHoraUtc.hora,
+        p_descripcion: descripcion.trim() || null,
+      });
+
+      if (error) {
+        console.log(error);
+        mostrarMensaje(getRpcErrorMessage(error), "error");
+        return;
+      }
+
+      const cuentaDetalle = cuentaSeleccionada;
+      cerrarEdicionTransferencia(true);
+      mostrarMensaje("Transferencia actualizada correctamente");
+      await cargarCuentas(false);
+
+      if (cuentaDetalle) {
+        await verMovimientos(cuentaDetalle);
+      }
+    } finally {
+      setGuardandoTransferencia(false);
+    }
+  }
+
+  function solicitarEliminarTransferencia(movimiento) {
+    if (!movimiento?.transferencia_id) {
+      mostrarMensaje(
+        "Esta transferencia antigua no tiene una referencia vinculada",
+        "error"
+      );
+      return;
+    }
+
+    setTransferenciaParaEliminar({
+      transferencia_id: movimiento.transferencia_id,
+      descripcion: movimiento.descripcion,
+      monto: movimiento.monto,
+      tipo: movimiento.tipo,
+    });
+  }
+
+  async function confirmarEliminarTransferencia() {
+    if (!transferenciaParaEliminar || eliminandoTransferencia) return;
+
+    setEliminandoTransferencia(true);
+
+    try {
+      const { error } = await supabase.rpc("eliminar_transferencia", {
+        p_transferencia_id: transferenciaParaEliminar.transferencia_id,
+      });
+
+      if (error) {
+        console.log(error);
+        mostrarMensaje(getRpcErrorMessage(error), "error");
+        return;
+      }
+
+      const cuentaDetalle = cuentaSeleccionada;
+      setTransferenciaParaEliminar(null);
+      mostrarMensaje("Transferencia eliminada correctamente");
+      await cargarCuentas(false);
+
+      if (cuentaDetalle) {
+        await verMovimientos(cuentaDetalle);
+      }
+    } finally {
+      setEliminandoTransferencia(false);
     }
   }
 
@@ -1344,36 +1831,54 @@ function Cuentas() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={irANuevaCuenta}
-          className="
-            flex
-            h-12
-            w-fit
-            items-center
-            gap-2
-            rounded-xl
-            border-2
-            border-red-400/35
-            bg-gradient-to-r
-            from-red-700
-            via-red-600
-            to-rose-600
-            px-5
-            text-sm
-            font-black
-            text-white
-            shadow-[0_16px_44px_rgba(239,68,68,0.20)]
-            transition
-            hover:-translate-y-0.5
-            hover:from-red-600
-            hover:to-rose-500
-          "
-        >
-          <Icon name="plus" className="h-4 w-4" />
-          Nueva cuenta
-        </button>
+        <div className="flex flex-col gap-3 sm:flex-row">
+          <button
+            type="button"
+            disabled={recalculandoSaldos}
+            onClick={recalcularSaldos}
+            title="Compara y sincroniza los saldos con el historial"
+            className="flex h-12 w-fit items-center gap-2 rounded-xl border-2 border-blue-400/25 bg-blue-500/[0.09] px-5 text-sm font-black text-blue-200 transition hover:-translate-y-0.5 hover:border-blue-400/40 hover:bg-blue-500/15 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            <Icon
+              name="refresh"
+              className={`h-4 w-4 ${
+                recalculandoSaldos ? "animate-spin" : ""
+              }`}
+            />
+            {recalculandoSaldos ? "Verificando..." : "Verificar saldos"}
+          </button>
+
+          <button
+            type="button"
+            onClick={irANuevaCuenta}
+            className="
+              flex
+              h-12
+              w-fit
+              items-center
+              gap-2
+              rounded-xl
+              border-2
+              border-red-400/35
+              bg-gradient-to-r
+              from-red-700
+              via-red-600
+              to-rose-600
+              px-5
+              text-sm
+              font-black
+              text-white
+              shadow-[0_16px_44px_rgba(239,68,68,0.20)]
+              transition
+              hover:-translate-y-0.5
+              hover:from-red-600
+              hover:to-rose-500
+            "
+          >
+            <Icon name="plus" className="h-4 w-4" />
+            Nueva cuenta
+          </button>
+        </div>
       </header>
 
       {cargando && <CuentasSkeleton />}
@@ -2387,7 +2892,7 @@ function Cuentas() {
                       py-5
                       transition
                       hover:bg-white/[0.025]
-                      sm:grid-cols-[125px_minmax(0,1fr)_170px_130px]
+                      sm:grid-cols-[120px_minmax(0,1fr)_160px_120px_92px]
                       sm:items-center
                       sm:px-8
                     "
@@ -2480,6 +2985,34 @@ function Cuentas() {
                         cuentaSeleccionada.moneda
                       )}
                     </p>
+
+                    <div className="flex justify-end gap-2">
+                      {transferenciaInterna && mov.transferencia_id ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={cargandoTransferencia}
+                            onClick={() => abrirEdicionTransferencia(mov)}
+                            title="Editar transferencia"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl border border-blue-500/30 bg-blue-500/[0.09] text-blue-300 transition hover:-translate-y-0.5 hover:bg-blue-500/16 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Icon name="edit" className="h-4 w-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={eliminandoTransferencia}
+                            onClick={() => solicitarEliminarTransferencia(mov)}
+                            title="Eliminar transferencia"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl border border-red-500/30 bg-red-500/[0.09] text-red-300 transition hover:-translate-y-0.5 hover:bg-red-500/16 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Icon name="trash" className="h-4 w-4" />
+                          </button>
+                        </>
+                      ) : (
+                        <span className="hidden sm:block" />
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -2660,6 +3193,36 @@ function Cuentas() {
 
             <div>
               <label className="mb-2.5 block text-sm font-semibold text-slate-300">
+                Fecha de la transferencia
+              </label>
+
+              <div className="relative">
+                <div className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-500">
+                  <Icon name="calendar" className="h-4 w-4" />
+                </div>
+
+                <input
+                  type="date"
+                  value={transferencia.fecha}
+                  max={fechaMaxima}
+                  disabled={transfiriendo}
+                  onChange={(e) =>
+                    setTransferencia({
+                      ...transferencia,
+                      fecha: e.target.value,
+                    })
+                  }
+                  className={`${inputClass} pl-11 [color-scheme:dark]`}
+                />
+              </div>
+
+              <p className="mt-2 text-xs leading-5 text-slate-500">
+                Elige el día real en que hiciste la transferencia.
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-2.5 block text-sm font-semibold text-slate-300">
                 Monto a enviar
               </label>
 
@@ -2682,6 +3245,36 @@ function Cuentas() {
                 }
                 className={inputClass}
               />
+            </div>
+
+            <div>
+              <div className="mb-2.5 flex items-center justify-between gap-3">
+                <label className="block text-sm font-semibold text-slate-300">
+                  Descripción opcional
+                </label>
+                <span className="text-[11px] font-semibold text-slate-600">
+                  {transferencia.descripcion.length}/180
+                </span>
+              </div>
+
+              <input
+                type="text"
+                maxLength={180}
+                disabled={transfiriendo}
+                value={transferencia.descripcion}
+                onChange={(e) =>
+                  setTransferencia({
+                    ...transferencia,
+                    descripcion: e.target.value,
+                  })
+                }
+                placeholder="Ej.: Ahorro mensual o pago pendiente"
+                className={inputClass}
+              />
+
+              <p className="mt-2 text-xs leading-5 text-slate-500">
+                Esta nota aparecerá en el historial de la transferencia.
+              </p>
             </div>
 
             {requiereConversion && (
@@ -2778,6 +3371,7 @@ function Cuentas() {
                 transfiriendo ||
                 !cuentaOrigenSeleccionada ||
                 !cuentaDestinoSeleccionada ||
+                !transferencia.fecha ||
                 !Number(transferencia.monto) ||
                 (requiereConversion &&
                   (!Number(tipoCambio) || Number(tipoCambio) <= 0))
@@ -3084,6 +3678,355 @@ function Cuentas() {
       </section>
 
       </div>
+
+      {/* =====================================================
+          MODAL EDITAR TRANSFERENCIA
+      ====================================================== */}
+
+      {transferenciaEditando && (
+        <div
+          className="fixed inset-0 z-[115] flex items-center justify-center bg-black/75 p-5 backdrop-blur-md"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              cerrarEdicionTransferencia();
+            }
+          }}
+        >
+          <section className="max-h-[calc(100vh-40px)] w-full max-w-2xl overflow-y-auto rounded-[30px] border-2 border-blue-500/30 bg-[#080c14]/98 shadow-[0_34px_120px_rgba(0,0,0,0.78)]">
+            <header className="flex items-start justify-between gap-5 border-b border-white/[0.09] px-7 py-6">
+              <div className="flex items-start gap-4">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/10 text-blue-300">
+                  <Icon name="transfer" className="h-5 w-5" />
+                </div>
+
+                <div>
+                  <h2 className="text-xl font-black text-white">
+                    Editar transferencia
+                  </h2>
+                  <p className="mt-1.5 text-sm leading-6 text-slate-400">
+                    Los cambios se aplicarán juntos en las dos cuentas.
+                  </p>
+                  <p className="mt-1 text-[10px] font-black uppercase tracking-[0.1em] text-violet-300">
+                    Ref. {transferenciaEditando.transferencia_id
+                      .slice(0, 8)
+                      .toUpperCase()}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={guardandoTransferencia}
+                onClick={() => cerrarEdicionTransferencia()}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.10] bg-white/[0.05] text-slate-400 transition hover:bg-white/[0.09] hover:text-white disabled:opacity-50"
+              >
+                <Icon name="close" className="h-5 w-5" />
+              </button>
+            </header>
+
+            <form
+              onSubmit={guardarEdicionTransferencia}
+              className="space-y-5 p-7"
+            >
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-2.5 block text-sm font-semibold text-slate-300">
+                    Cuenta de origen
+                  </label>
+                  <select
+                    value={transferenciaEdicion.origen}
+                    disabled={guardandoTransferencia}
+                    onChange={(e) => {
+                      const origen = e.target.value;
+                      setTransferenciaEdicion((actual) => ({
+                        ...actual,
+                        origen,
+                        destino:
+                          actual.destino === origen ? "" : actual.destino,
+                      }));
+                    }}
+                    className={inputClass}
+                  >
+                    <option value="">Seleccionar cuenta</option>
+                    {cuentas.map((cuenta) => (
+                      <option key={cuenta.id} value={cuenta.id}>
+                        {cuenta.nombre} · {normalizarMoneda(cuenta.moneda)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-2.5 block text-sm font-semibold text-slate-300">
+                    Cuenta de destino
+                  </label>
+                  <select
+                    value={transferenciaEdicion.destino}
+                    disabled={guardandoTransferencia || !transferenciaEdicion.origen}
+                    onChange={(e) =>
+                      setTransferenciaEdicion((actual) => ({
+                        ...actual,
+                        destino: e.target.value,
+                      }))
+                    }
+                    className={inputClass}
+                  >
+                    <option value="">Seleccionar cuenta</option>
+                    {cuentasDestinoEdicion.map((cuenta) => (
+                      <option key={cuenta.id} value={cuenta.id}>
+                        {cuenta.nombre} · {normalizarMoneda(cuenta.moneda)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-2.5 block text-sm font-semibold text-slate-300">
+                    Fecha de la transferencia
+                  </label>
+                  <div className="relative">
+                    <div className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-500">
+                      <Icon name="calendar" className="h-4 w-4" />
+                    </div>
+                    <input
+                      type="date"
+                      value={transferenciaEdicion.fecha}
+                      max={fechaMaxima}
+                      disabled={guardandoTransferencia}
+                      onChange={(e) =>
+                        setTransferenciaEdicion((actual) => ({
+                          ...actual,
+                          fecha: e.target.value,
+                        }))
+                      }
+                      className={`${inputClass} pl-11 [color-scheme:dark]`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-2.5 block text-sm font-semibold text-slate-300">
+                    Monto enviado
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={transferenciaEdicion.monto}
+                    disabled={guardandoTransferencia}
+                    onChange={(e) =>
+                      setTransferenciaEdicion((actual) => ({
+                        ...actual,
+                        monto: e.target.value,
+                      }))
+                    }
+                    placeholder={
+                      cuentaOrigenEdicion?.moneda === "USD"
+                        ? "$ 0.00"
+                        : "S/ 0.00"
+                    }
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2.5 flex items-center justify-between gap-3">
+                  <label className="block text-sm font-semibold text-slate-300">
+                    Descripción opcional
+                  </label>
+                  <span className="text-[11px] font-semibold text-slate-600">
+                    {transferenciaEdicion.descripcion.length}/180
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  maxLength={180}
+                  value={transferenciaEdicion.descripcion}
+                  disabled={guardandoTransferencia}
+                  onChange={(e) =>
+                    setTransferenciaEdicion((actual) => ({
+                      ...actual,
+                      descripcion: e.target.value,
+                    }))
+                  }
+                  placeholder="Ej.: Ahorro mensual o pago pendiente"
+                  className={inputClass}
+                />
+              </div>
+
+              {requiereConversionEdicion && (
+                <div className="rounded-2xl border border-amber-500/25 bg-amber-500/[0.07] p-4">
+                  <label className="block text-sm font-semibold text-amber-200">
+                    Tipo de cambio manual
+                  </label>
+                  <div className="mt-2 flex items-center gap-3">
+                    <span className="shrink-0 text-sm font-bold text-slate-300">
+                      1 USD = S/
+                    </span>
+                    <input
+                      type="number"
+                      min="0.0001"
+                      step="0.0001"
+                      value={tipoCambioEdicion}
+                      disabled={guardandoTransferencia}
+                      onChange={(e) => setTipoCambioEdicion(e.target.value)}
+                      placeholder="3.6000"
+                      className={inputClass}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cuentaDestinoEdicion && Number(transferenciaEdicion.monto) > 0 && (
+                <div className="rounded-2xl border border-blue-500/25 bg-blue-500/[0.07] p-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-sm font-semibold text-slate-400">
+                      La cuenta de destino recibirá
+                    </span>
+                    <span className="text-xl font-black text-white">
+                      {montoDestinoEdicion > 0
+                        ? formatearDinero(
+                            montoDestinoEdicion,
+                            cuentaDestinoEdicion.moneda
+                          )
+                        : "—"}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-violet-500/20 bg-violet-500/[0.06] px-4 py-3 text-xs leading-5 text-violet-200/80">
+                Se conservará la hora original. La fecha, el monto y los saldos
+                de ambas cuentas se actualizarán automáticamente.
+              </div>
+
+              <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={guardandoTransferencia}
+                  onClick={() => cerrarEdicionTransferencia()}
+                  className="h-12 flex-1 rounded-xl border border-white/[0.10] bg-white/[0.05] px-5 text-sm font-bold text-slate-300 transition hover:bg-white/[0.09] disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={guardandoTransferencia}
+                  className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl border-2 border-blue-400/30 bg-blue-600 px-5 text-sm font-black text-white transition hover:-translate-y-0.5 hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {guardandoTransferencia ? (
+                    <>
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+                      Guardando...
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="edit" className="h-4 w-4" />
+                      Guardar cambios
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {/* =====================================================
+          MODAL ELIMINAR TRANSFERENCIA
+      ====================================================== */}
+
+      {transferenciaParaEliminar && (
+        <div
+          className="fixed inset-0 z-[116] flex items-center justify-center bg-black/75 p-5 backdrop-blur-md"
+          onMouseDown={(event) => {
+            if (
+              event.target === event.currentTarget &&
+              !eliminandoTransferencia
+            ) {
+              setTransferenciaParaEliminar(null);
+            }
+          }}
+        >
+          <section className="w-full max-w-md overflow-hidden rounded-[28px] border-2 border-red-500/30 bg-[#080c14]/98 shadow-[0_34px_120px_rgba(0,0,0,0.78)]">
+            <header className="border-b border-white/[0.09] px-7 py-6">
+              <div className="flex items-start gap-4">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-red-500/30 bg-red-500/10 text-red-300">
+                  <Icon name="trash" className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-xl font-black text-white">
+                    Eliminar transferencia
+                  </h2>
+                  <p className="mt-1.5 text-sm leading-6 text-slate-400">
+                    Se eliminarán juntos la salida y el ingreso vinculados.
+                  </p>
+                </div>
+              </div>
+            </header>
+
+            <div className="px-7 py-6">
+              <div className="rounded-2xl border border-white/[0.10] bg-white/[0.04] p-5">
+                <p className="text-xs font-black uppercase tracking-[0.1em] text-violet-300">
+                  Ref. {transferenciaParaEliminar.transferencia_id
+                    .slice(0, 8)
+                    .toUpperCase()}
+                </p>
+                <p className="mt-3 text-base font-black text-white">
+                  {transferenciaParaEliminar.descripcion || "Transferencia interna"}
+                </p>
+                <p className="mt-2 text-sm font-bold text-blue-300">
+                  {transferenciaParaEliminar.tipo === "INGRESO" ? "+" : "−"}
+                  {formatearDinero(
+                    transferenciaParaEliminar.monto,
+                    cuentaSeleccionada?.moneda
+                  )}
+                </p>
+              </div>
+
+              <div className="mt-5 flex items-start gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-4 py-3">
+                <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <p className="text-xs leading-5 text-slate-400">
+                  Los saldos de ambas cuentas se recalcularán automáticamente.
+                  Esta acción no se puede deshacer.
+                </p>
+              </div>
+
+              <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={eliminandoTransferencia}
+                  onClick={() => setTransferenciaParaEliminar(null)}
+                  className="h-12 flex-1 rounded-xl border border-white/[0.10] bg-white/[0.05] px-5 text-sm font-bold text-slate-300 transition hover:bg-white/[0.09] disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={eliminandoTransferencia}
+                  onClick={confirmarEliminarTransferencia}
+                  className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl border-2 border-red-400/35 bg-gradient-to-r from-red-700 to-rose-600 px-5 text-sm font-black text-white transition hover:-translate-y-0.5 hover:from-red-600 hover:to-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {eliminandoTransferencia ? (
+                    <>
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+                      Eliminando...
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="trash" className="h-4 w-4" />
+                      Eliminar transferencia
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* =====================================================
           MODAL ARCHIVAR CUENTA
