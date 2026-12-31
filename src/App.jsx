@@ -121,47 +121,28 @@ function Layout({ children }) {
 
       {/* CAPA OSCURA SUAVE */}
 
-      <div
-        className="
-          pointer-events-none
-          fixed
-          inset-0
-          z-[1]
-          bg-[linear-gradient(180deg,rgba(2,4,9,0.08)_0%,rgba(2,4,9,0.14)_48%,rgba(2,4,9,0.34)_100%)]
-        "
-      />
-
-
-      {/* ILUMINACIÓN AMBIENTAL */}
-
-      <div
-        className="
-          pointer-events-none
-          fixed
-          inset-0
-          z-[2]
-          bg-[radial-gradient(circle_at_18%_5%,rgba(220,38,38,0.10),transparent_27%),radial-gradient(circle_at_82%_4%,rgba(91,33,182,0.06),transparent_30%)]
-        "
-      />
-
-
-      {/* CAPA OSCURA DEL MENÚ MÓVIL */}
-
-      {sidebarAbierto && (
-        <button
-          type="button"
-          aria-label="Cerrar menú lateral"
-          onClick={() => setSidebarAbierto(false)}
+        <div
           className="
+            pointer-events-none
             fixed
             inset-0
-            z-40
-            bg-black/70
-            backdrop-blur-sm
-            lg:hidden
+            z-[1]
+            bg-[linear-gradient(180deg,rgba(2,4,9,0.08)_0%,rgba(2,4,9,0.14)_48%,rgba(2,4,9,0.34)_100%)]
           "
         />
-      )}
+
+
+        {/* ILUMINACIÓN AMBIENTAL */}
+
+        <div
+          className="
+            pointer-events-none
+            fixed
+            inset-0
+            z-[2]
+            bg-[radial-gradient(circle_at_18%_5%,rgba(220,38,38,0.10),transparent_27%),radial-gradient(circle_at_82%_4%,rgba(91,33,182,0.06),transparent_30%)]
+          "
+        />
 
 
       {/* ESTRUCTURA GENERAL */}
@@ -176,6 +157,24 @@ function Layout({ children }) {
           min-w-0
         "
       >
+        {/* CAPA OSCURA DEL MENÚ MÓVIL */}
+
+        {sidebarAbierto && (
+          <button
+            type="button"
+            aria-label="Cerrar menú lateral"
+            onClick={() => setSidebarAbierto(false)}
+            className="
+              fixed
+              inset-0
+              z-40
+              bg-black/70
+              backdrop-blur-sm
+              lg:hidden
+            "
+          />
+        )}
+
         {/* SIDEBAR RESPONSIVE */}
 
         <div
